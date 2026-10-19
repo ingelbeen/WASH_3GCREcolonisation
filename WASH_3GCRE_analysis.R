@@ -3,7 +3,7 @@
 # Enterobacterales (3GCR-E): global ecological analysis in healthy populations #
 ################################################################################
 
-# Last edited by Brecht Ingelbeen, 13/10/2026
+# Last edited by Brecht Ingelbeen, 12/10/2026
 # script follows the order of the manuscript, but does not contain Figure 1 (created in ppt)
 
 ### 0. PACKAGES AND IMPORT DATA ####
@@ -11,7 +11,7 @@
 pacman::p_load(readxl, dplyr, tidyr, stringr, purrr, tibble, ggplot2, patchwork,
                ggnewscale, scales, geepack, brms, posterior, readr)
 # import data
-raw <- read_excel("ESBL_CRE_FecalColonization_HealthyIndividuals_GlobalEvidence_v16.xlsx", sheet = "Primary Studies") |> rename_with(str_squish)
+raw <- read_excel("ESBL_CRE_FecalColonization_HealthyIndividuals_GlobalEvidence_v18_JMPfixed.xlsx", sheet = "Primary Studies") |> rename_with(str_squish)
 jmp_w <- read_excel("JMP_2025_WLD.xlsx", sheet = "wat")
 jmp_s <- read_excel("JMP_2025_WLD.xlsx", sheet = "san") # JMP only needed for the WASH time-trend sentence (section 8), individual matching JMP data is already added in the study spreadsheet
 
@@ -61,7 +61,8 @@ dat <- raw |>  mutate(
     npos     = num(`N Positive ESBL/3GCR`),    # checked, no studies with only percentages reported
     npos_ec  = num(`N Positive ESBL E. coli`),
     npos_cre = num(`N Positive CRE/CPE`),
-    prev_pct_num = num(str_remove(`Prevalence ESBL (%)`, "%")),
+    prev_pct_num = num(str_remove(`Prevalence ESBL/3GCR (%)`, "%")),
+    year_from_pub = is.na(map_dbl(`Year(s) Sample Collection`, max_year)),   # TRUE = sampling year missing, publication year used
     year     = map_dbl(`Year(s) Sample Collection`, max_year),
     year     = if_else(is.na(year), num(`Year Published`), year),
     year_c   = year - 2015,
@@ -69,8 +70,7 @@ dat <- raw |>  mutate(
     gdp      = num(`GDP per capita (current int$, matched year)`),
     # ---- WATER ladder (surface 0, unimproved 1, limited 2, basic 3, safely managed 4)
     w_sm_db  = num(`Safely Managed Water (granular, stratum-matched) (%)`),   # contains the imputed values
-    w_sm_imp = !is.na(num(`Safely Managed Water - imputation SD (%)`)),       # TRUE = value was imputed
-    w_sm_obs = if_else(w_sm_imp, NA_real_, w_sm_db),                          # observed JMP value only
+    w_sm_imp = !is.na(num(`Safely Managed Water - imputation SD (%)`)) | is.na(w_sm_db),   # TRUE = value was, or still needs to be, imputed    w_sm_obs = if_else(w_sm_imp, NA_real_, w_sm_db),                          # observed JMP value only
     w_bas    = num(`At Least Basic Water (granular, stratum-matched) (%)`),   # cumulative (basic + SM)
     w_pip    = num(`Piped Water Supply (%)`),
     w_lim    = num(`Limited Water Service (>30 min) (%)`),
@@ -95,12 +95,26 @@ dat <- raw |>  mutate(
                       levels = c("Urban", "Rural", "Unspecified")),
     .row = row_number())
 
+# check how often a study year is missing and replaced by the year of publication
+say("[MS] sampling year missing, publication year used for %d observations", sum(dat$year_from_pub))
+table(dat$year, useNA = "always")
+
+# observations in dat with N (participants) missing
+dat |> filter(is.na(N)) |> select(ref, `First Author`, Country, N, npos, npos_ec)
+
+# observations dropped from all analyses: N, year or both counts unusable
+dat |> filter(is.na(N) | is.na(year) | !((!is.na(npos) & npos <= N) | (!is.na(npos_ec) & npos_ec <= N))) |>
+  select(ref, `First Author`, Country, N, npos, npos_ec, year)
+
+# wash data ok
+table(dat$w_bas, useNA = "always")
+table(dat$s_basic, useNA = "always")
+table(dat$wash_ok)
+
 # keep only observations with complete data for modelling: N, year present, counts <= N (outcome present for all-species OR E. coli)
 dat_ok <- dat |>  filter(!is.na(N), !is.na(year),
          (!is.na(npos) & npos <= N) | (!is.na(npos_ec) & npos_ec <= N)) #none dropped
 dat_w <- dat_ok |> filter(wash_ok)          # rows that can enter any WASH analysis / imputation
-message("Rows without JMP WASH linkage (kept for prevalence/time trend only): ",
-        paste(dat_ok$ref[!dat_ok$wash_ok], collapse = ", "))
 
 # primary analysis set (all-species 3GCR-E)
 ana <- dat_ok |> filter(!is.na(npos), npos <= N) |> mutate(nneg = N - npos, prev = npos / N)
@@ -113,10 +127,14 @@ ana_ec <- dat_ok |> filter(!is.na(npos_ec), npos_ec <= N) |> mutate(nneg = N - n
 rare_ec <- ana_ec |> count(subreg) |> filter(n < 4) |> pull(subreg) # similarly, combining rare subregions
 ana_ec  <- ana_ec |> mutate(subreg_g = if_else(is.na(subreg) | subreg %in% rare_ec, "Other", subreg))
 
-# counts for Fig 1 (study selection flow chart) "107 observations ... from 94 unique studies, covering 59804 participants in 56 countries"
+# counts for Fig 1 (study selection flow chart) 
 say("[MS] observations = %d | unique studies = %d | participants = %s | countries = %d | subregions = %d",
     nrow(ana), n_distinct(ana$study_id), format(sum(ana$N), big.mark = ","),
     n_distinct(ana$Country), n_distinct(ana$subreg))
+# E. coli sensitivity analyses
+say("[MS] E. coli set: observations = %d | unique studies = %d | participants = %s | countries = %d | subregions = %d",
+    nrow(ana_ec), n_distinct(ana_ec$study_id), format(sum(ana_ec$N), big.mark = ","),
+    n_distinct(ana_ec$Country), n_distinct(ana_ec$subreg))
 
 ### 2. OUTCOME  (3GCR-E all species; 3GCR-E. coli for the sensitivity analysis) ####
 # Primary outcome  : npos      / N   (all-species 3GCR-E)
@@ -364,8 +382,8 @@ say("[MS] imputed values range %.1f%% (%s) to %.1f%% (%s)",
     max(imp_rows$w_sm_mean), imp_rows$Country[which.max(imp_rows$w_sm_mean)])
 
 ### 8. RESULTS - TIME TREND (Table 1, Figure 3) ####
-mt <- gee(cbind(npos, nneg) ~ year_c, ana)
-mq <- gee(cbind(npos, nneg) ~ year_c + I(year_c^2), ana)
+mt <- gee(cbind(npos, nneg) ~ subreg_g + year_c, ana)
+mq <- gee(cbind(npos, nneg) ~ subreg_g + year_c + I(year_c^2), ana)
 o  <- or_gee(mt, "year_c")
 say("[MS] overall OR per year %s; quadratic term p = %.2f",
     fmt_or(o["OR"], o["lo"], o["hi"]), summary(mq)$coefficients["I(year_c^2)", "Pr(>|W|)"])
@@ -384,11 +402,50 @@ b <- coef(mq); say("turning point at %.0f", 2015 - b["year_c"] / (2 * b["I(year_
 gr <- tibble(year_c = -13:7); print(gr |> mutate(year = year_c + 2015,
                                                  pct = 100 * plogis(b[1] + b[2]*year_c + b[3]*year_c^2)))
 
+# ---- Does the trend slow down? Curvature (quadratic year term): overall, adjusted for subregion, and per continent ----
+quad_p <- function(d, adj = NULL) {
+  f <- as.formula(paste("cbind(npos, nneg) ~", paste(c(adj, "year_c", "I(year_c^2)"), collapse = " + ")))
+  m <- tryCatch(gee(f, d), error = function(e) NULL)
+  if (is.null(m) || anyNA(coef(m)))                      # e.g. Americas: too few observations
+    return(tibble(n_obs = nrow(d), n_countries = n_distinct(d$Country), coef = NA_real_, p = NA_real_, turning_year = NA_real_))
+  s <- summary(m)$coefficients["I(year_c^2)", ]
+  tibble(n_obs = nrow(d), n_countries = n_distinct(d$Country), coef = s[["Estimate"]], p = s[["Pr(>|W|)"]],
+         turning_year = if (s[["Estimate"]] < 0) unname(2015 - coef(m)["year_c"] / (2 * coef(m)["I(year_c^2)"])) else NA_real_)
+}
+curv <- bind_rows(c(list(`All, unadjusted`         = quad_p(ana),
+                         `All, adjusted subregion` = quad_p(ana, adj = "subreg_g")),
+                    map(set_names(c("Africa", "Asia", "Europe", "Americas")), ~ quad_p(filter(ana, continent == .x)))),
+                  .id = "group")
+print(curv)   # negative coef = slowing; turning_year = peak of the log-odds curve
+# does the curvature differ between continents? (Wald test, subregion-adjusted)
+a4 <- filter(ana, continent %in% c("Africa", "Asia", "Europe", "Americas"))
+m_common <- gee(cbind(npos, nneg) ~ subreg_g + year_c + I(year_c^2), a4)
+m_bycont <- gee(cbind(npos, nneg) ~ subreg_g + year_c + I(year_c^2) + year_c:continent + I(year_c^2):continent, a4)
+print(anova(m_common, m_bycont))
+
 # ---- Table 1: standardised to 2015 (interpolation) and projected to 2025 -------
 ana_t <- ana |> filter(subreg %in% keep, !is.na(continent)) |>
   mutate(subreg = factor(subreg), continent = factor(continent)) |> arrange(cid)
 m2015 <- gee(cbind(npos, nneg) ~ subreg + year_c, ana_t)
 mproj <- gee(cbind(npos, nneg) ~ subreg + year_c:continent, ana_t)
+
+# year slope per continent from the projection model (source of the OR range in the Discussion)
+cf <- coef(summary(mproj))
+sl <- cf[grepl("^year_c:continent", rownames(cf)), , drop = FALSE]
+cont_slopes <- tibble(
+  continent = sub("^year_c:continent", "", rownames(sl)),
+  OR = exp(sl[, "Estimate"]),
+  lo = exp(sl[, "Estimate"] - 1.96 * sl[, "Std.err"]),
+  hi = exp(sl[, "Estimate"] + 1.96 * sl[, "Std.err"])
+) |>
+  left_join(ana_t |> group_by(continent) |>
+              summarise(n_obs = n(), n_countries = n_distinct(Country)), by = "continent")
+print(cont_slopes)
+for (i in seq_len(nrow(cont_slopes)))
+  say("[MS] %-8s OR per year %s (n=%d obs, %d countries)", cont_slopes$continent[i],
+      fmt_or(cont_slopes$OR[i], cont_slopes$lo[i], cont_slopes$hi[i]),
+      cont_slopes$n_obs[i], cont_slopes$n_countries[i])
+
 pci <- function(fit, newdata) {
   X <- model.matrix(delete.response(terms(fit)), newdata,
                     xlev = list(subreg = levels(ana_t$subreg), continent = levels(ana_t$continent)))
@@ -416,17 +473,28 @@ jmp_nm <- function(x, nm) {
   if (x %in% nm) x else if (x %in% names(fix)) fix[[x]] else { h <- nm[startsWith(nm, x)]; if (length(h)) h[1] else NA_character_ }
 }
 jmp_get <- function(tab, nm, y, col) { v <- tab[[col]][tab$name == nm & tab$year == y]; if (length(v)) v[1] else NA_real_ }
-wash_trend <- function(tab, stem, yr) {
-  # unweighted mean over the UNIQUE study countries (one value per country), national total stratum
+
+# unique JMP names of the study countries (same matching as before; Taiwan -> NA, dropped)
+study_nms <- function(tab) {
   nm_all <- na.omit(unique(tab$name))
-  nms <- unique(na.omit(map_chr(ana$Country, jmp_nm, nm = nm_all)))
-  mean(map_dbl(nms, ~ jmp_get(tab, .x, yr, paste0(stem, "_t"))), na.rm = TRUE)
+  unique(na.omit(map_chr(ana$Country, jmp_nm, nm = nm_all)))
 }
-say("[MS] mean WASH coverage at the study country/stratum, 2000 -> 2022 (JMP; Taiwan has no JMP series):")
-say("     safely managed water   %.1f -> %.1f", wash_trend(jmp_w, "wat_sm", 2000),    wash_trend(jmp_w, "wat_sm", 2022))
-say("     at-least-basic water   %.1f -> %.1f", wash_trend(jmp_w, "wat_basal", 2000), wash_trend(jmp_w, "wat_basal", 2022))
-say("     safely managed sanit.  %.1f -> %.1f", wash_trend(jmp_s, "san_sm", 2000),    wash_trend(jmp_s, "san_sm", 2022))
-say("     at-least-basic sanit.  %.1f -> %.1f", wash_trend(jmp_s, "san_basal", 2000), wash_trend(jmp_s, "san_basal", 2022))
+
+# median (IQR) in 2000 and 2022 over countries with a value in BOTH years
+wash_trend <- function(tab, stem, y0 = 2000, y1 = 2022) {
+  nms <- study_nms(tab)
+  v0 <- map_dbl(nms, ~ jmp_get(tab, .x, y0, paste0(stem, "_t")))
+  v1 <- map_dbl(nms, ~ jmp_get(tab, .x, y1, paste0(stem, "_t")))
+  ok <- !is.na(v0) & !is.na(v1)               # <- the restriction to countries with data in both years
+  q  <- function(v) sprintf("%.1f (IQR %.1f-%.1f)", median(v), quantile(v, .25), quantile(v, .75))
+  sprintf("n=%d countries: %s -> %s", sum(ok), q(v0[ok]), q(v1[ok]))
+}
+
+say("[MS] median WASH coverage in the study countries, 2000 -> 2022 (JMP national total; Taiwan has no JMP series):")
+say("     safely managed water   %s", wash_trend(jmp_w, "wat_sm"))
+say("     at-least-basic water   %s", wash_trend(jmp_w, "wat_basal"))
+say("     safely managed sanit.  %s", wash_trend(jmp_s, "san_sm"))
+say("     at-least-basic sanit.  %s", wash_trend(jmp_s, "san_basal"))
 
 # ---- Figure 3 -----------------------------------------------------------------
 int_years <- scale_x_continuous(breaks = breaks_width(2), labels = label_number(accuracy = 1, big.mark = ""))
@@ -623,10 +691,22 @@ say("[MS] %d of %d observations reported species-confirmed 3GCR-E. coli counts",
 say("[MS] pooled 3GCR-E. coli %.1f%% (median %.1f%%) vs all-species %.1f%% (median %.1f%%)",
     100*sum(ec_in_ana$npos_ec)/sum(ec_in_ana$N), 100*median(ec_in_ana$npos_ec/ec_in_ana$N),
     100*sum(ana$npos)/sum(ana$N), 100*median(ana$prev))
+# overall association
 fit_ecw <- fit_models(paste("w_ladder +", BASE), imps_ec, resp = "npos_ec")
 fit_ecs <- fit_models(paste("s_ladder +", BASE), ana_ec_w,  resp = "npos_ec")
 say("[MS] E. coli, one step up water ladder       OR %s (manuscript 0.80, 0.47-1.41)", pool_ctr(fit_ecw, lc(c(b_w_ladder = 1)), "w")$text)
 say("[MS] E. coli, one step up sanitation ladder  OR %s (manuscript 0.82, 0.56-1.21)", pool_ctr(fit_ecs, lc(c(b_s_ladder = 1)), "s")$text)
+# rung transition effect
+fit_ecwc <- fit_models(paste("w_surf + w_unimp + w_lim + w_basic +", BASE), imps_ec,  resp = "npos_ec")
+fit_ecsc <- fit_models(paste("s_ns + s_unimp + s_lim + s_basic +", BASE),   ana_ec_w, resp = "npos_ec")
+
+res_ec_wsteps <- imap_dfr(w_steps, ~ pool_ctr(fit_ecwc, .x, .y))
+res_ec_ssteps <- imap_dfr(s_steps, ~ pool_ctr(fit_ecsc, .x, .y))
+
+print(res_ec_wsteps |> select(term, text))
+print(res_ec_ssteps |> select(term, text))
+say("[MS] E. coli, basic -> safely managed: water OR %s | sanitation OR %s",
+    res_ec_wsteps$text[4], res_ec_ssteps$text[4])
 
 ### 13. COLLINEARITY OF JMP LADDER SCORES WITH GDP PER CAPITA ####
 gd <- ana_mean |> filter(!is.na(gdp))
@@ -648,3 +728,4 @@ if (RUN_LMIC) {
   print(bind_rows(pool_ctr(f_lw, lc(c(b_w_ladder = 1)), "LMIC water ladder"),
                   pool_ctr(f_ls, lc(c(b_s_ladder = 1)), "LMIC sanitation ladder")) |> select(term, text))
 }
+
