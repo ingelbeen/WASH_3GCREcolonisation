@@ -13,7 +13,7 @@ pacman::p_load(readxl, dplyr, tidyr, stringr, purrr, tibble, ggplot2, patchwork,
                rnaturalearth, rnaturalearthdata, countrycode, ragg, ggrepel,
                ggnewscale)
 # import data
-raw <- read_excel("ESBL_CRE_FecalColonization_HealthyIndividuals_GlobalEvidence_v18_JMPfixed.xlsx", sheet = "Primary Studies") |> rename_with(str_squish)
+raw <- read_excel("ESBL_CRE_FecalColonization_HealthyIndividuals_GlobalEvidence_v19.xlsx", sheet = "Primary Studies") |> rename_with(str_squish)
 jmp_w <- read_excel("JMP_2025_WLD.xlsx", sheet = "wat")
 jmp_s <- read_excel("JMP_2025_WLD.xlsx", sheet = "san") # JMP only needed for the WASH time-trend sentence (section 8), individual matching JMP data is already added in the study spreadsheet
 
