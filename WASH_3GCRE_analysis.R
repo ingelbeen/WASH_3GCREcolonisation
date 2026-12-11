@@ -3,13 +3,15 @@
 # Enterobacterales (3GCR-E): global ecological analysis in healthy populations #
 ################################################################################
 
-# Last edited by Brecht Ingelbeen, 12/10/2026
-# script follows the order of the manuscript, but does not contain Figure 1 (created in ppt)
+# Last edited by Brecht Ingelbeen, 06/12/2026
+# the script follows the order of the manuscript, but does not contain Figure 1 (created in ppt)
 
 ### 0. PACKAGES AND IMPORT DATA ####
 # packages
 pacman::p_load(readxl, dplyr, tidyr, stringr, purrr, tibble, ggplot2, patchwork,
-               ggnewscale, scales, geepack, brms, posterior, readr)
+               ggnewscale, scales, geepack, brms, posterior, readr, sf, 
+               rnaturalearth, rnaturalearthdata, countrycode, ragg, ggrepel,
+               ggnewscale)
 # import data
 raw <- read_excel("ESBL_CRE_FecalColonization_HealthyIndividuals_GlobalEvidence_v18_JMPfixed.xlsx", sheet = "Primary Studies") |> rename_with(str_squish)
 jmp_w <- read_excel("JMP_2025_WLD.xlsx", sheet = "wat")
@@ -70,7 +72,8 @@ dat <- raw |>  mutate(
     gdp      = num(`GDP per capita (current int$, matched year)`),
     # ---- WATER ladder (surface 0, unimproved 1, limited 2, basic 3, safely managed 4)
     w_sm_db  = num(`Safely Managed Water (granular, stratum-matched) (%)`),   # contains the imputed values
-    w_sm_imp = !is.na(num(`Safely Managed Water - imputation SD (%)`)) | is.na(w_sm_db),   # TRUE = value was, or still needs to be, imputed    w_sm_obs = if_else(w_sm_imp, NA_real_, w_sm_db),                          # observed JMP value only
+    w_sm_imp = !is.na(num(`Safely Managed Water - imputation SD (%)`)) | is.na(w_sm_db),   # TRUE = value was, or still needs to be, imputed
+    w_sm_obs = if_else(w_sm_imp, NA_real_, w_sm_db),                          # observed JMP value only
     w_bas    = num(`At Least Basic Water (granular, stratum-matched) (%)`),   # cumulative (basic + SM)
     w_pip    = num(`Piped Water Supply (%)`),
     w_lim    = num(`Limited Water Service (>30 min) (%)`),
@@ -326,7 +329,9 @@ print(ana |> group_by(subreg) |> summarise(n = n(), median_prev = round(100*medi
 period <- function(y) cut(y, c(-Inf, 2009, 2019, Inf), labels = c("<=2009", "2010-2019", "2020-2022"))
 print(ana |> group_by(period = period(year)) |>
         summarise(n_obs = n(), cases = sum(npos), N = sum(N), pooled_pct = round(100*cases/N, 1),
-                  mean_of_studies_pct = round(100*mean(prev), 1), median_pct = round(100*median(prev), 1)))
+                  mean_of_studies_pct = round(100*mean(prev), 1), median_pct = round(100*median(prev), 1),
+                  q1_pct = round(100*quantile(prev, 0.25), 1), q3_pct = round(100*quantile(prev, 0.75), 1),
+                  iqr = sprintf("%.1f–%.1f", q1_pct, q3_pct)))
 
 # ladder scores and rung coverage, averaged across imputations (water) / direct (sanitation)
 wsc <- rowMeans(sapply(imps_ana, `[[`, "w_ladder"))      # water-ladder score averaged over imputations
@@ -342,24 +347,71 @@ say("[MS] water vs sanitation ladder-score correlation r = %.2f", cor(wsc, ana_w
 # ---- Figure 2 ---------------------------------------------------------------
 keep <- ana |> count(subreg) |> filter(n >= 3) |> pull(subreg)
 ord  <- ana |> filter(subreg %in% keep) |> group_by(subreg) |> summarise(m = median(prev)) |> arrange(m) |> pull(subreg)
+extra2  <- c("Northern America", "Eastern Europe", "Australia and New Zealand", "Southern Africa")
+keep2   <- union(keep, extra2)
+cont_ord <- c("Africa", "Americas", "Asia", "Europe", "Oceania")
+
+# order: continent (Africa, Americas, Asia, Europe, Oceania); within continent by median prevalence
+sub_info <- ana |> filter(subreg %in% keep2) |>
+  group_by(subreg) |>
+  summarise(n = n(), m = median(prev), .groups = "drop") |>
+  mutate(continent = factor(unname(cont_map[subreg]), levels = cont_ord),
+         lab = paste0(subreg, " (n=", n, ")")) |>
+  arrange(continent, subreg)          
+ord2 <- sub_info$lab                                   # first level is plotted at the top of each facet
+
 ladder_cov <- function(d, cols)
-  d |> filter(subreg %in% keep) |> group_by(subreg) |>
+  d |> filter(subreg %in% keep2) |> group_by(subreg) |>
   summarise(across(all_of(cols), ~ mean(.x, na.rm = TRUE)), .groups = "drop") |>
   rowwise() |> mutate(across(all_of(cols), ~ 100 * .x / sum(c_across(all_of(cols))))) |> ungroup() |>
-  pivot_longer(all_of(cols), names_to = "rung", values_to = "pct") |> mutate(rung = factor(rung, levels = cols))
-fig2A <- ggplot(ladder_cov(ana_mean, water_order), aes(pct, factor(subreg, ord), fill = rung)) +
-  geom_col(position = position_stack(reverse = TRUE)) +
+  pivot_longer(all_of(cols), names_to = "rung", values_to = "pct") |>
+  mutate(rung = factor(rung, levels = cols)) |>
+  left_join(sub_info |> select(subreg, continent, lab), by = "subreg") |>
+  mutate(lab = factor(lab, levels = rev(ord2)))     # was: levels = ord2
+
+fig2_theme <- list(
+  facet_grid(continent ~ ., scales = "free_y", space = "free_y", switch = "y"),
+  theme(strip.placement = "outside", strip.text.y.left = element_text(angle = 90, face = "bold"),
+        panel.spacing.y = unit(0.3, "lines")),
+  theme(strip.clip = "off"))
+
+fig2A <- ggplot(ladder_cov(ana_mean, water_order), aes(pct, lab, fill = rung)) +
+  geom_col(position = position_stack(reverse = TRUE)) + fig2_theme +
   scale_fill_manual(values = water_rung_cols, labels = water_rung_lab, breaks = water_order, name = NULL,
                     guide = guide_legend(reverse = TRUE)) +
   labs(title = "A  Water ladder distribution", x = "Population (%)", y = NULL)
-fig2B <- ggplot(ladder_cov(ana_mean, san_order), aes(pct, factor(subreg, ord), fill = rung)) +
-  geom_col(position = position_stack(reverse = TRUE)) +
+fig2B <- ggplot(ladder_cov(ana_mean, san_order), aes(pct, lab, fill = rung)) +
+  geom_col(position = position_stack(reverse = TRUE)) + fig2_theme +
+  theme(strip.text.y.left = element_blank(),                    # continent strips only on panel A
+        axis.text.y  = element_blank(),                         # subregion labels only on panel A
+        axis.ticks.y = element_blank()) +
   scale_fill_manual(values = san_rung_cols, labels = san_rung_lab, breaks = san_order, name = NULL,
                     guide = guide_legend(reverse = TRUE)) +
   labs(title = "B  Sanitation ladder distribution", x = "Population (%)", y = NULL)
 figure2 <- fig2A + fig2B
 figure2
-ggsave("figure2.jpg", plot = figure2, width = 12, height = 4, dpi = 300)
+ggsave("figure2.tif", plot = figure2, width = 12, height = 6, dpi = 600)
+# 
+# keep <- ana |> count(subreg) |> filter(n >= 3) |> pull(subreg)
+# ord  <- ana |> filter(subreg %in% keep) |> group_by(subreg) |> summarise(m = median(prev)) |> arrange(m) |> pull(subreg)
+# ladder_cov <- function(d, cols)
+#   d |> filter(subreg %in% keep) |> group_by(subreg) |>
+#   summarise(across(all_of(cols), ~ mean(.x, na.rm = TRUE)), .groups = "drop") |>
+#   rowwise() |> mutate(across(all_of(cols), ~ 100 * .x / sum(c_across(all_of(cols))))) |> ungroup() |>
+#   pivot_longer(all_of(cols), names_to = "rung", values_to = "pct") |> mutate(rung = factor(rung, levels = cols))
+# fig2A <- ggplot(ladder_cov(ana_mean, water_order), aes(pct, factor(subreg, ord), fill = rung)) +
+#   geom_col(position = position_stack(reverse = TRUE)) +
+#   scale_fill_manual(values = water_rung_cols, labels = water_rung_lab, breaks = water_order, name = NULL,
+#                     guide = guide_legend(reverse = TRUE)) +
+#   labs(title = "A  Water ladder distribution", x = "Population (%)", y = NULL)
+# fig2B <- ggplot(ladder_cov(ana_mean, san_order), aes(pct, factor(subreg, ord), fill = rung)) +
+#   geom_col(position = position_stack(reverse = TRUE)) +
+#   scale_fill_manual(values = san_rung_cols, labels = san_rung_lab, breaks = san_order, name = NULL,
+#                     guide = guide_legend(reverse = TRUE)) +
+#   labs(title = "B  Sanitation ladder distribution", x = "Population (%)", y = NULL)
+# figure2 <- fig2A + fig2B
+# figure2
+# ggsave("figure2.jpg", plot = figure2, width = 12, height = 4, dpi = 300)
 
 ### 7. RESULTS - MULTIPLE IMPUTATION OF SAFELY-MANAGED WATER COVERAGE ####
 n_miss <- sum(ana_w$w_sm_imp)
@@ -389,7 +441,7 @@ say("[MS] overall OR per year %s; quadratic term p = %.2f",
     fmt_or(o["OR"], o["lo"], o["hi"]), summary(mq)$coefficients["I(year_c^2)", "Pr(>|W|)"])
 say("     = %.1f%% per year on the odds scale",
     100*(o["OR"] - 1))
-for (cc in c("Africa", "Asia", "Europe")) {
+for (cc in c("Africa", "Asia", "Europe", "Americas")) {
   oc <- or_gee(gee(cbind(npos, nneg) ~ year_c, filter(ana, continent == cc)), "year_c")
   say("     %-7s OR per year %s", cc, fmt_or(oc["OR"], oc["lo"], oc["hi"]))
 }
@@ -517,18 +569,20 @@ fig3A <- ggplot(ana, aes(year, 100*prev)) +
 fig3B <- ggplot(filter(ana, subreg %in% keep), aes(100*prev, factor(subreg, ord), fill = subreg)) +
   geom_boxplot(outlier.size = 0.6, show.legend = FALSE) + scale_fill_manual(values = subreg_cols) +
   labs(title = "B  3GCR-E prevalence by UN M49 subregion", x = "3GCR-E prevalence (%)", y = NULL)
-fig3C <- ggplot(filter(ana, !is.na(npos_cre)), aes(year, 100*npos_cre/N)) +
-  geom_point(aes(colour = subreg, size = sqrt(N)), alpha = 0.75) +
-  scale_colour_manual(values = subreg_cols, limits = names(subreg_cols), drop = FALSE, name = "Subregion", na.translate = FALSE) +
-  scale_size_continuous(guide = "none") + new_scale_colour() +
-  geom_smooth(aes(colour = continent, linetype = continent), method = "lm", se = FALSE, linewidth = 1) +
-  scale_colour_manual(values = cont_cols, name = "Continent trend") +
-  scale_linetype_manual(values = cont_lty, name = "Continent trend") + int_years +
-  coord_cartesian(ylim = c(0, 15)) +
-  labs(title = "C  Carbapenem-resistant Enterobacterales prevalence", x = "Year of sample collection", y = "CRE prevalence (%)")
-figure3 <- fig3A + fig3B + (fig3C + theme(legend.position = "none")) +  plot_layout(nrow = 1, guides = "collect")
+# eventually not used
+# fig3C <- ggplot(filter(ana, !is.na(npos_cre)), aes(year, 100*npos_cre/N)) +
+#   geom_point(aes(colour = subreg, size = sqrt(N)), alpha = 0.75) +
+#   scale_colour_manual(values = subreg_cols, limits = names(subreg_cols), drop = FALSE, name = "Subregion", na.translate = FALSE) +
+#   scale_size_continuous(guide = "none") + new_scale_colour() +
+#   geom_smooth(aes(colour = continent, linetype = continent), method = "lm", se = FALSE, linewidth = 1) +
+#   scale_colour_manual(values = cont_cols, name = "Continent trend") +
+#   scale_linetype_manual(values = cont_lty, name = "Continent trend") + int_years +
+#   coord_cartesian(ylim = c(0, 15)) +
+#   labs(title = "C  Carbapenem-resistant Enterobacterales prevalence", x = "Year of sample collection", y = "CRE prevalence (%)")
+figure3 <- fig3A + fig3B + plot_layout(nrow = 1, guides = "collect")
 figure3
-ggsave("figure3.jpg", plot = figure3, dpi = 300, width = 16, height = 7)
+ggsave("figure3_2panels.jpg", plot = figure3, dpi = 300, width = 12.5, height = 5.9)
+
 
 ### 9. RESULTS - ASSOCIATION: COLONISATION, WASH AND ANTIBIOTIC USE (Bayesian beta-binomial GLMMs & Fig 4) ####
 # Water models are fitted in every imputed dataset and pooled with Rubin's rules;
@@ -550,12 +604,7 @@ print(bind_rows(pool_ctr(fit_mutual, lc(c(b_w_ladder = 1)), "Water ladder, mutua
                 pool_ctr(fit_mutual, lc(c(b_s_ladder = 1)), "Sanitation ladder, mutually adjusted for water")) |>
         select(term, text))
 
-# complete-case: only observations with directly observed safely-managed water
-ana_cc <- ana_w |> filter(!w_sm_imp) |>
-  mutate(w_sm = w_sm_obs, w_basic = pmax(w_bas - w_sm, 0)) |> derive_water()
-fit_cc <- fit_models(paste("w_ladder +", BASE), ana_cc)
-say("[MS] complete case (n = %d): water ladder OR %s",
-    nrow(ana_cc), pool_ctr(fit_cc, lc(c(b_w_ladder = 1)), "cc")$text)
+# complete-case analysis for safely-managed water: see section 14
 
 # ---- Figure 4 ------------------------------------------------------------------
 ana_mean <- ana_mean |> mutate(s_ladder = ana_w$s_ladder[match(.row, ana_w$.row)])
@@ -587,9 +636,12 @@ fig4D <- ggplot(filter(ana_mean, !is.na(w_ladder), !is.na(s_ladder)), aes(w_ladd
   scale_colour_viridis_c(option = "magma", direction = -1, name = "Prevalence (%)") +
   scale_size_continuous(guide = "none") + xlim(0, 4) + ylim(0, 4) +
   labs(title = "D  Water vs sanitation ladder jointly", x = "Water-ladder score (0-4)", y = "Sanitation-ladder score (0-4)")
+r_ws <- cor(filter(ana_mean, !is.na(w_ladder), !is.na(s_ladder))$w_ladder,
+            filter(ana_mean, !is.na(w_ladder), !is.na(s_ladder))$s_ladder)
+fig4D <- fig4D + annotate("text", x = 0.1, y = 3.9, hjust = 0, label = sprintf("r = %.2f", r_ws))
 figure4 <- (fig4A + fig4B) / (fig4C + fig4D) + plot_layout(guides = "collect") & theme(legend.position = "right")
 figure4
-ggsave("figure4.jpg", plot = figure4, width = 12, height = 9, dpi = 300)
+ggsave("figure4.tif", plot = figure4, width = 12, height = 9, dpi = 400)
 
 ### 10. RESULTS - GAINS FROM SPECIFIC STEPS UP THE LADDER (Compositional (rung-level) models & Figure 5) ####
 # Rung percentages enter the model with the TOP rung (safely managed) as reference, so the
@@ -626,46 +678,63 @@ print(bind_rows(
   map_dfr(c(.2, .4), ~ abs_diff(fit_wc, w_steps[[4]], .x) |> mutate(ladder = "water")),
   map_dfr(c(.2, .4), ~ abs_diff(fit_sc, s_steps[[4]], .x) |> mutate(ladder = "sanitation"))))
 
-# ---- Figure 5 (top = highest rung; bottom row = continuous safely-managed coverage) ----
+# ---- Figure 5: aORs by service level (top = mean score; below = transitions, highest level first) ----
 fmt_ci <- function(or, lo, hi)
   gsub(".", "\u00B7", sprintf("%.2f (%.2f\u2013%.2f)", or, lo, hi), fixed = TRUE)
 
-mk_fig5 <- function(overall, steps, title) {
-  lev <- c(steps$term, "Whole ladder, per step")                           # bottom -> top
-  d <- bind_rows(overall |> mutate(term = "Whole ladder, per step"), steps) |>
-    mutate(sig   = lo > 1 | hi < 1,
-           kind  = if_else(term %in% steps$term, "Transition (10% of population)", "Whole ladder"),
-           term  = factor(term, levels = lev),
-           label = fmt_ci(OR, lo, hi))
-  ggplot(d, aes(OR, term, colour = sig, shape = kind)) +
+mk_fig5 <- function(steps, mean_row, title, show_labels = TRUE) {
+  lab_mean  <- "Mean ladder score,\nper one level higher"
+  grp_mean  <- "Overall\nincrease"
+  grp_shift <- "Per 10% of the population\nshifting up one service level"
+  steps <- steps |> mutate(term = sub("^(Surface|Open defecation).*→ unimproved$",
+                                      "Surface water/\nopen defecation\n→ unimproved", term, perl = TRUE))
+  d <- bind_rows(
+    mean_row |> mutate(term = lab_mean, grp = grp_mean),
+    steps    |> mutate(grp = grp_shift)) |>
+    mutate(sig  = lo > 1 | hi < 1,
+           grp  = factor(grp, levels = c(grp_mean, grp_shift)),
+           term = factor(term, levels = rev(c(lab_mean, rev(unique(steps$term))))))
+  p <- ggplot(d, aes(OR, term, colour = sig)) +
     geom_vline(xintercept = 1, linetype = 2, colour = "grey50") +
-    geom_hline(yintercept = length(lev) - 0.5, colour = "grey85") +        # separates whole ladder from transitions
     geom_pointrange(aes(xmin = lo, xmax = hi), linewidth = 0.9, fatten = 3) +
-    geom_text(aes(label = label), nudge_y = -0.32, size = 2.7,             # small label, centred under the estimate
-              colour = "grey25", show.legend = FALSE) +
-    scale_x_log10() +
-    scale_y_discrete(expand = expansion(add = c(0.8, 0.5))) +               # room for the label under the bottom row
+    geom_text(aes(label = gsub("\\.", "·", sprintf("%.2f (%.2f–%.2f)", OR, lo, hi))),
+              vjust = -1, size = 3, colour = "grey20", show.legend = FALSE) +
+    facet_grid(grp ~ ., scales = "free_y", space = "free_y", switch = "y") +
+    scale_x_log10(limits = c(0.35, 3.1), breaks = c(0.4, 0.5, 0.7, 1, 1.5, 2, 3)) +    
     scale_colour_manual(values = effect_cols, guide = "none") +
-    scale_shape_manual(values = c(`Whole ladder` = 15, `Transition (10% of population)` = 16), name = NULL) +
-    labs(title = title, x = "Adjusted OR for 3GCR-E colonisation (log scale)", y = NULL)
+    labs(title = title, x = "aOR for 3GCR-E colonisation (log scale)", y = NULL) +
+    theme(strip.placement = "outside",
+          strip.text.y.left = element_text(angle = 90, face = "bold", size = 8, lineheight = 0.9))
+  if (!show_labels) p <- p + theme(strip.text.y.left = element_blank(), strip.background.y = element_blank(),
+                                   axis.text.y = element_blank(), axis.ticks.y = element_blank())
+  p
 }
-fig5A <- mk_fig5(res_w, res_wsteps, "A  Water ladder")
-fig5B <- mk_fig5(res_s, res_ssteps, "B  Sanitation ladder")
-figure5 <- fig5A + fig5B + plot_layout(guides = "collect") & theme(legend.position = "none")
+fig5A <- mk_fig5(res_wsteps, res_w, "A  Drinking water")
+fig5B <- mk_fig5(res_ssteps, res_s, "B  Sanitation", show_labels = FALSE)
+figure5 <- fig5A + fig5B + plot_layout(widths = c(1, 1))
 figure5
-ggsave("figure5.jpg", plot = figure5, width = 12, height = 3, dpi = 300)
+ggsave("figure5.tif", plot = figure5, width = 10, height = 3.6, dpi = 600)
 
 ### 11. RESULTS - RURAL VS URBAN SETTING (Figure 6) ####
 
 ur <- ana_w |> filter(setting != "Unspecified")
 say("[MS] %d observations specified urban (n=%d) or rural (n=%d); %d unspecified (national estimates)",
     nrow(ur), sum(ur$setting == "Urban"), sum(ur$setting == "Rural"), sum(ana_w$setting == "Unspecified"))
-pooled_by <- ana_w |> group_by(setting) |> summarise(pooled_pct = 100*sum(npos)/sum(N))
-say("[MS] crude pooled prevalence rural %.1f%% vs urban %.1f%%",
-    pooled_by$pooled_pct[pooled_by$setting == "Rural"], pooled_by$pooled_pct[pooled_by$setting == "Urban"])
+pooled_by <- ana_w |> group_by(setting) |>
+  summarise(pooled_pct = 100*sum(npos)/sum(N),
+            median_pct = 100*median(prev),
+            q1_pct     = 100*quantile(prev, 0.25),
+            q3_pct     = 100*quantile(prev, 0.75))
+say("[MS] crude prevalence rural: pooled %.1f%%, median %.1f%% (IQR %.1f–%.1f) vs urban: pooled %.1f%%, median %.1f%% (IQR %.1f–%.1f)",
+    pooled_by$pooled_pct[pooled_by$setting == "Rural"], pooled_by$median_pct[pooled_by$setting == "Rural"],
+    pooled_by$q1_pct[pooled_by$setting == "Rural"],     pooled_by$q3_pct[pooled_by$setting == "Rural"],
+    pooled_by$pooled_pct[pooled_by$setting == "Urban"], pooled_by$median_pct[pooled_by$setting == "Urban"],
+    pooled_by$q1_pct[pooled_by$setting == "Urban"],     pooled_by$q3_pct[pooled_by$setting == "Urban"])
 wsm_mean <- rowMeans(sapply(imps_ana, `[[`, "w_sm"))
-say("[MS] median safely-managed water: rural %.1f%% vs urban %.1f%%",
-    median(wsm_mean[ana_w$setting == "Rural"]), median(wsm_mean[ana_w$setting == "Urban"]))
+iqr <- function(x) quantile(x, c(.25, .75), names = FALSE)
+r_sm <- wsm_mean[ana_w$setting == "Rural"]; u_sm <- wsm_mean[ana_w$setting == "Urban"]
+say("[MS] median safely-managed water: rural %.1f%% (IQR %.1f–%.1f) vs urban %.1f%% (IQR %.1f–%.1f)",
+    median(r_sm), iqr(r_sm)[1], iqr(r_sm)[2], median(u_sm), iqr(u_sm)[1], iqr(u_sm)[2])
 imps_ur <- map(imps_ana, ~ .x |> filter(setting != "Unspecified") |> mutate(setting = droplevels(setting)))
 fit_set  <- fit_models("setting + year_c + (1|subreg_g)",        imps_ur)
 fit_setw <- fit_models("setting + w_sm + year_c + (1|subreg_g)", imps_ur)
@@ -716,6 +785,22 @@ say("Pearson r (log GDP vs sanitation-ladder score)  = %.2f", cor(log(gd$gdp), g
 say("Pearson r (water vs sanitation ladder score)    = %.2f", cor(gd$w_ladder, gd$s_ladder, use = "complete.obs"))
 # GDP is NOT added to the primary models (the analysis is kept to WASH vs colonisation).
 
+### 14. RESULTS - SENSITIVITY ANALYSIS: COMPLETE CASE FOR SAFELY-MANAGED WATER ####
+# only observations with directly observed (not imputed) safely-managed water; single fit, no pooling
+ana_cc <- ana_w |> filter(!w_sm_imp) |> mutate(w_sm = w_sm_obs) |> derive_water()
+say("[MS] complete case: %d of %d observations (%d countries) with observed safely-managed water",
+    nrow(ana_cc), nrow(ana_w), n_distinct(ana_cc$Country))
+# overall association
+fit_ccw <- fit_models(paste("w_ladder +", BASE), ana_cc)
+say("[MS] complete case, one step up water ladder  OR %s (imputed: %s)",
+    pool_ctr(fit_ccw, lc(c(b_w_ladder = 1)), "w")$text, res_w$text)
+# rung transition effect
+fit_ccwc <- fit_models(paste("w_surf + w_unimp + w_lim + w_basic +", BASE), ana_cc)
+res_cc_wsteps <- imap_dfr(w_steps, ~ pool_ctr(fit_ccwc, .x, .y))
+print(res_cc_wsteps |> select(term, text))
+say("[MS] complete case, basic -> safely managed water OR %s (imputed: %s)",
+    res_cc_wsteps$text[4], res_wsteps$text[4])
+
 ### 15. OPTIONAL: LMIC-ONLY SENSITIVITY (supplementary; not in the current text) ####
 if (RUN_LMIC) {
   HIC <- c("Australia","Belgium","Cyprus","Denmark","France","Germany","Hungary","Japan","Netherlands",
@@ -726,6 +811,198 @@ if (RUN_LMIC) {
   f_lw <- fit_models(paste("w_ladder +", BASE), imps_lmic)
   f_ls <- fit_models(paste("s_ladder +", BASE), filter(ana_w, !(Country %in% HIC)))
   print(bind_rows(pool_ctr(f_lw, lc(c(b_w_ladder = 1)), "LMIC water ladder"),
-                  pool_ctr(f_ls, lc(c(b_s_ladder = 1)), "LMIC sanitation ladder")) |> select(term, text))
+                  pool_ctr(f_ls, lc(c(b_s_ladder = 1)), "LMIC sanitation ladder")) |> select(term, text))}
+
+### 16. MAP OF COUNTRIES IN ANALYSIS - ADDED AS A PANEL IN FIG3 ###
+# Base map: Natural Earth (public domain) -> compatible with CC BY 
+# Output: TIFF, LZW, 600 dpi, Arial, max width 19.05 cm
+fig_font <- "Arial"            # PLOS: Arial, Times or Symbol, 8-12 pt
+out_dir  <- "figures"; dir.create(out_dir, showWarnings = FALSE)
+label_subreg <- TRUE           # print names of subregions with data on the map
+# prevalence: 10 bands of 10%, light to dark teal. Teal is not used for any
+# subregion, and the lightest band is tinted, so white (no data) does not read as 0%
+prev_brk <- seq(10, 90, 10)
+prev_pal <- colorRampPalette(c("#D4EDEA", "#5FB3AB", "#1B6F6A", "#062E2C"))(10)
+prev_val <- scales::rescale(seq(5, 95, 10), from = c(0, 100))   # one colour per band
+
+# DATA: same 125 observations as `ana`
+min_year <- function(s) {
+  y <- as.integer(unlist(regmatches(s, gregexpr("(19|20)\\d{2}", s))))
+  if (length(y)) min(y) else NA_real_
 }
 
+d <- dat |>
+  filter(!is.na(N), !is.na(npos), npos <= N, !is.na(year)) |>
+  mutate(
+    study = sub("[a-z]?(-[RU])?$", "", ref),     # 57b-R, 57c -> 57; N19a -> N19
+    prev  = 100 * npos / N,
+    y1    = year,                                # latest sampling year, as in models
+    y0    = coalesce(map_dbl(`Year(s) Sample Collection`, min_year), year),
+    iso3  = countrycode(Country, "country.name", "iso3c",
+                        custom_match = c(Taiwan = "TWN")),
+    period = cut(y1, c(-Inf, 2009, 2019, Inf),
+                 labels = c("Before 2010", "2010–2019", "2020–2023")))
+
+say("Map data: %d observations, %d studies, %d countries",
+    nrow(d), n_distinct(d$study), n_distinct(d$iso3))   
+
+by_country <- d |>
+  group_by(iso3, Country, continent) |>
+  summarise(med_prev = median(prev), n_studies = n_distinct(study),
+            first = min(y0), last = max(y1), .groups = "drop")
+
+# BASE MAP (Natural Earth, Equal Earth projection)
+crs_map <- "EPSG:8857"
+
+world <- ne_countries(scale = 50, returnclass = "sf") |>
+  filter(admin != "Antarctica") |>
+  mutate(iso3 = if_else(iso_a3_eh == "-99", adm0_a3, iso_a3_eh),
+         # UN M49: intermediate region where it exists (Africa, Latin America),
+         # otherwise subregion -> same grouping as `subreg` in dat
+         subreg = coalesce(
+           countrycode(iso3, "iso3c", "un.regionintermediate.name", warn = FALSE),
+           countrycode(iso3, "iso3c", "un.regionsub.name", warn = FALSE,
+                       custom_match = c(TWN = "Eastern Asia")))) |>
+  select(iso3, subreg) |>
+  st_transform(crs_map) |> st_make_valid()
+
+miss <- setdiff(by_country$iso3, world$iso3)
+if (length(miss)) warning("Not on base map: ", paste(miss, collapse = ", "))
+
+# check: subregions on the map = subregions used in the analysis
+chk <- d |> distinct(iso3, Country, subreg) |>
+  left_join(st_drop_geometry(world), by = "iso3", suffix = c("", "_map")) |>
+  filter(subreg != subreg_map)
+if (nrow(chk)) print(chk)
+
+map_dat <- left_join(world, by_country, by = "iso3")
+
+# subregion outlines (borders within a subregion dissolved), only for
+# subregions with data
+subreg_poly <- world |>
+  filter(subreg %in% d$subreg) |>
+  group_by(subreg) |> summarise(.groups = "drop")
+
+# subregion colours: same palette as Figures 3-4 of the analysis script
+# (continent hue family, shades light -> mid by alphabetical subregion)
+if (!exists("subreg_cols")) {
+  fam <- list(Africa   = c(light = "#FEC44F", mid = "#EC7014"),
+              Asia     = c(light = "#FC9272", mid = "#DE2D26"),
+              Europe   = c(light = "#A1D99B", mid = "#41AB5D"),
+              Americas = c(light = "#9ECAE1", mid = "#4292C6"),
+              Oceania  = c(light = "#BCBDDC", mid = "#807DBA"))
+  subreg_levels <- sort(unique(na.omit(ana$subreg)))
+  subreg_cols <- unlist(lapply(names(fam), function(cc) {
+    srs <- sort(subreg_levels[unname(cont_map[subreg_levels]) == cc])
+    if (!length(srs)) return(NULL)
+    setNames(colorRampPalette(fam[[cc]])(length(srs)), srs)
+  }))
+}
+stopifnot(all(subreg_poly$subreg %in% names(subreg_cols)))
+
+# subregion legend: one column per continent (columns padded with blank keys)
+cont_of  <- unname(cont_map[names(subreg_cols)])
+leg_rows <- max(table(cont_of))
+leg_lev  <- unlist(lapply(unique(cont_of), function(cc) {
+  s <- names(subreg_cols)[cont_of == cc]
+  c(s, if (length(s) < leg_rows) paste0(".pad_", cc, seq_len(leg_rows - length(s))))
+}))
+leg_cols <- c(subreg_cols, setNames(rep("transparent", length(leg_lev) - length(subreg_cols)),
+                                    setdiff(leg_lev, names(subreg_cols))))
+
+theme_map <- theme_void(base_size = 9, base_family = fig_font) +
+  theme(legend.position = "right",
+        legend.title = element_text(size = 8), legend.text = element_text(size = 8),
+        plot.margin = margin(2, 2, 2, 2, "mm"))
+
+# no data = white, so it is not confused with the lowest prevalence band
+fill_prev <- function(...) scale_fill_stepsn(
+  colours = prev_pal, values = prev_val,
+  breaks = prev_brk, limits = c(0, 100), na.value = "white",
+  guide = guide_coloursteps(barwidth = unit(3, "mm"), barheight = unit(35, "mm"),
+                            show.limits = TRUE, title.position = "top"), ...)
+
+# FIGURE: median prevalence (choropleth) + subregions
+fig_map <- ggplot() +
+  geom_sf(data = map_dat, aes(fill = med_prev), colour = "grey70", linewidth = 0.1) +
+  fill_prev(name = "Median 3GCR-E\nprevalence (%)") +
+  geom_sf(data = subreg_poly, aes(colour = subreg), fill = NA, linewidth = 0.4,
+          key_glyph = "path") +
+  scale_colour_manual(
+    values = subreg_cols, limits = names(subreg_cols), name = "UN M49 subregion",
+    guide = guide_legend(ncol = 1, override.aes = list(linewidth = 1.2),
+                         keywidth = unit(6, "mm"), keyheight = unit(3, "mm"))) +
+  coord_sf(crs = crs_map, expand = FALSE) +
+  theme_map + theme(legend.box = "horizontal", legend.box.just = "top")
+
+ggsave(file.path(out_dir, "Fig_map_prevalence.tif"), fig_map, device = agg_tiff,
+       width = 22, height = 9, units = "cm", dpi = 600,
+       compression = "lzw", bg = "white")
+
+# FIGURE: map (A) combined with Figure 3 (B, C); one subregion legend for all panels
+# A: prevalence legend and subregion legend (colour blocks) side by side, right of the map
+fig_mapA <- ggplot() +
+  geom_sf(data = map_dat, aes(fill = med_prev), colour = "grey70", linewidth = 0.1) +
+  fill_prev(name = "Median 3GCR-E\nprevalence (%)") +
+  geom_sf(data = subreg_poly, aes(colour = subreg), fill = NA, linewidth = 0.4,
+          key_glyph = "point") +                                   # legend keys as colour blocks
+  scale_colour_manual(values = subreg_cols, limits = names(subreg_cols), name = "UN M49 subregion",
+                      guide = guide_legend(ncol = 1, override.aes = list(shape = 15, size = 3.5))) +
+  # crop the outer Pacific (Equal Earth metres): keeps Hawaii (x -14.4e6) and New Zealand
+  # (x 15.4e6), drops Samoa, Tonga and Fiji (no data); keeps the tip of South America
+  coord_sf(crs = crs_map, xlim = c(-14.6e6, 16.0e6), ylim = c(-6.7e6, 8.4e6), expand = FALSE) +
+  theme_map + theme(legend.box = "horizontal", legend.box.just = "top") +
+  labs(title = "A  Median 3GCR-E prevalence by country")
+# B: as fig3A; subregion colours explained in A, continent trend legend inside the panel
+fig3B_comb <- ggplot(ana, aes(year, 100*prev)) +
+  geom_point(aes(colour = subreg, size = sqrt(N)), alpha = 0.75) +
+  scale_colour_manual(values = subreg_cols, guide = "none") +
+  scale_size_continuous(guide = "none") + new_scale_colour() +
+  geom_line(data = cont_pred, aes(year, prev, colour = continent, linetype = continent),
+            linewidth = 0.8, inherit.aes = FALSE) +
+  scale_colour_manual(values = cont_cols, name = "Continent trend") +
+  scale_linetype_manual(values = cont_lty, name = "Continent trend") +
+  scale_x_continuous(breaks = seq(2000, 2020, 10)) +       # fewer year labels than fig3A
+  labs(title = "B  3GCR-E prevalence by year", x = "Year of sample collection", y = "3GCR-E prevalence (%)") +
+  theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1),   # top-left, inside
+        legend.background = element_rect(fill = alpha("white", 0.7), colour = NA),
+        legend.key.width = unit(8, "mm"))
+# C: fig3B as is (no legend of its own)
+fig3C_comb <- fig3B + labs(title = "C  3GCR-E prevalence by subregion")
+
+# shared text settings (PLOS: >= 8 pt)
+theme_comb <- theme(text = element_text(family = fig_font, size = 8),
+                    plot.title = element_text(size = 9, face = "bold"),
+                    plot.title.position = "plot",                    # titles A-C aligned left
+                    legend.text = element_text(size = 8), legend.title = element_text(size = 8),
+                    legend.key.size = unit(3.2, "mm"), plot.margin = margin(1, 2, 1, 2, "mm"))
+# A is wrapped so B and C are not aligned to the map panel (they then use the full width,
+# including the space under A's legends); the map row height is what the 2:1 map needs
+fig_comb <- wrap_elements(full = fig_mapA + theme_comb) /
+  (fig3B_comb + fig3C_comb + plot_layout(widths = c(1, 1)) &
+     theme_comb & theme(axis.text = element_text(size = 8))) +
+  plot_layout(heights = c(8, 7.5))                               # bottom panels about square
+fig_comb
+ggsave(file.path(out_dir, "Fig_map_trend_combined.tif"), fig_comb, device = agg_tiff,
+       width = 19.05, height = 17, units = "cm", dpi = 600,
+       compression = "lzw", bg = "white")
+
+# FIGURE: maps by period
+by_period <- d |>
+  group_by(iso3, period) |>
+  summarise(med_prev = median(prev), .groups = "drop")
+
+map_period <- world |>
+  cross_join(tibble(period = factor(levels(d$period), levels(d$period)))) |>
+  left_join(by_period, by = c("iso3", "period"))
+
+fig_periods <- ggplot(map_period) +
+  geom_sf(aes(fill = med_prev), colour = "grey70", linewidth = 0.05) +
+  facet_wrap(~ period, ncol = 1) +
+  fill_prev(name = "Median 3GCR-E prevalence (%)") +
+  coord_sf(crs = crs_map, expand = FALSE) +
+  theme_map + theme(strip.text = element_text(size = 9, face = "bold"))
+
+ggsave(file.path(out_dir, "Fig_map_periods.tif"), fig_periods, device = agg_tiff,
+       width = 13.2, height = 20, units = "cm", dpi = 600,
+       compression = "lzw", bg = "white")
